@@ -210,8 +210,17 @@ class HostPlacementSpec(NamedTuple):
                 else:
                     ip_address(unwrap_ipv6(network))
             except ValueError as e:
-                # logging?
+                try:
+                    port_val = int(host_spec.network)
+                except ValueError:
+                    port_val = None
+                if port_val not in (None, 0):
+                    validate_port(port_val, 'rgw_frontend_port')
                 raise e
+
+        if not require_network:
+            return host_spec
+
         host_spec.validate()
         return host_spec
 
@@ -1447,6 +1456,7 @@ class NFSServiceSpec(ServiceSpec):
                  cephfs_client_log_dir: Optional[str] = None,
                  mem_stats_disable: bool = False,
                  clients_per_pool: Optional[int] = None,
+                 log_to_file: bool = False,
                  ):
         assert service_type == 'nfs'
         super(NFSServiceSpec, self).__init__(
@@ -1492,6 +1502,8 @@ class NFSServiceSpec(ServiceSpec):
         # Disables per-component memory-statistics capture in NFS_CORE_PARAM.
         # Applied at daemon startup only; requires daemon restart to take effect.
         self.mem_stats_disable = mem_stats_disable
+        # When True, NFS-Ganesha writes server logs to a file instead of STDERR.
+        self.log_to_file = log_to_file
 
         # Max independent CephFS client handles Ganesha may use per filesystem.
         self.clients_per_pool = clients_per_pool
@@ -1800,6 +1812,9 @@ class RGWSpec(ServiceSpec):
                  rgw_exit_timeout_secs: int = 120,
                  qat: Optional[Dict[str, str]] = None,
                  d3n_cache: Optional[Dict[str, Any]] = None,
+                 metrics_push_enabled: Optional[bool] = None,
+                 metrics_push_interval: Optional[int] = None,
+                 metrics_push_timeout: Optional[int] = None,
                  ):
         assert service_type == 'rgw', service_type
 
@@ -1871,6 +1886,13 @@ class RGWSpec(ServiceSpec):
 
         self.qat = qat or {}
         self.d3n_cache = d3n_cache or {}
+
+        # Enable periodic push of per-bucket/per-user usage metrics to pushgateway
+        self.metrics_push_enabled = metrics_push_enabled
+        # How often (in seconds) the metrics push job runs (default: 3600 = 1 hour)
+        self.metrics_push_interval = metrics_push_interval
+        # Max time (in seconds) the job can run before being killed (default: 300)
+        self.metrics_push_timeout = metrics_push_timeout
 
     def get_port_start(self) -> List[int]:
         ports = self.get_port()
@@ -2055,6 +2077,14 @@ class RGWSpec(ServiceSpec):
         if self.rgw_zone and not self.rgw_realm:
             raise SpecValidationError('Cannot add RGW: Zone specified but no realm specified')
 
+        if self.rgw_frontend_port is not None:
+            try:
+                port_val = int(self.rgw_frontend_port)
+            except (TypeError, ValueError):
+                port_val = None
+            if port_val not in (None, 0):
+                validate_port(port_val, 'rgw_frontend_port')
+
         if self.rgw_frontend_type is not None:
             if self.rgw_frontend_type not in ['beast', 'civetweb']:
                 raise SpecValidationError(
@@ -2095,6 +2125,17 @@ class RGWSpec(ServiceSpec):
                 D3NCacheSpec.from_json(self.d3n_cache)
             except D3NCacheError as e:
                 raise SpecValidationError(str(e))
+
+        verify_boolean(self.metrics_push_enabled, 'metrics_push_enabled')
+        verify_int(self.metrics_push_interval, 'metrics_push_interval')
+        verify_int(self.metrics_push_timeout, 'metrics_push_timeout')
+        if self.metrics_push_enabled:
+            if self.metrics_push_interval is not None and self.metrics_push_interval < 60:
+                raise SpecValidationError(
+                    'metrics_push_interval must be at least 60 seconds')
+            if self.metrics_push_timeout is not None and self.metrics_push_timeout < 30:
+                raise SpecValidationError(
+                    'metrics_push_timeout must be at least 30 seconds')
 
 
 yaml.add_representer(RGWSpec, ServiceSpec.yaml_representer)
