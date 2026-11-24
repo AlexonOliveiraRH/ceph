@@ -1123,6 +1123,28 @@ int PGBackendTestFixture::read_object(
   }
 }
 
+int PGBackendTestFixture::direct_read(
+  PGBackend* backend,
+  const hobject_t& hoid,
+  uint64_t offset,
+  uint64_t length,
+  bufferlist& out_data)
+{
+  // do_op refuses a direct read to a pool without EC optimizations.
+  if (!backend->get_is_ec_optimized()) {
+    return -EOPNOTSUPP;
+  }
+  std::vector<OSDOp> ops(1);
+  ops[0].op.op = CEPH_OSD_OP_READ;
+  ops[0].op.extent.offset = offset;
+  ops[0].op.extent.length = length;
+  int r = backend->check_direct_read(ops);
+  if (r < 0) {
+    return r;
+  }
+  return backend->objects_read_local(hoid, offset, length, 0, &out_data);
+}
+
 void PGBackendTestFixture::visualize_miscompare(
   const std::string& obj_name,
   const char* expected_buf,
@@ -1520,12 +1542,13 @@ int PGBackendTestFixture::write_attribute(
   const std::string& obj_name,
   const std::string& attr_name,
   const std::string& attr_value,
-  bool force_all_shards)
+  bool force_all_shards,
+  bool run)
 {
   return run_primary_op(
     [this, obj_name, attr_name, attr_value, force_all_shards](std::shared_ptr<int> result) {
       do_write_attribute_impl(obj_name, attr_name, attr_value, force_all_shards, result);
-    });
+    }, run);
 }
 
 int PGBackendTestFixture::list_attributes(

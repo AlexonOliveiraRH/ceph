@@ -789,6 +789,18 @@ public:
     uint64_t object_size,
     bool fast_read = false);
 
+  /**
+   * Direct read of one extent from the shard of backend. As in
+   * PrimaryLogPG::do_op, a read that holds none of the shard's data is
+   * refused with -EINVAL.
+   */
+  int direct_read(
+    PGBackend* backend,
+    const hobject_t& hoid,
+    uint64_t offset,
+    uint64_t length,
+    bufferlist& out_data);
+
   int delete_object(const std::string& obj_name);
 
   /**
@@ -937,7 +949,8 @@ public:
     const std::string& obj_name,
     const std::string& attr_name,
     const std::string& attr_value,
-    bool force_all_shards);
+    bool force_all_shards,
+    bool run = true);
 
   /**
    * List all attributes on an object.

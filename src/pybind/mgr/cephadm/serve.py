@@ -1700,6 +1700,13 @@ class CephadmServe:
                 if self.mgr.log_deploy_configuration:
                     daemon_params['log_deploy_configuration'] = True
 
+                # crash daemon ids use the short hostname while the cephx key
+                # is client.crash.<inventory host>: pass the auth entity
+                # explicitly so the deployed unit authenticates as the key
+                # even when the two names differ.
+                if daemon_spec.daemon_type == 'crash':
+                    daemon_params['auth_entity'] = daemon_spec.entity_name()
+
                 daemon_spec, extra_container_args, extra_entrypoint_args = self._setup_extra_deployment_args(daemon_spec, daemon_params)
                 init_containers = self._setup_init_containers(daemon_spec, daemon_params)
 
@@ -1709,8 +1716,9 @@ class CephadmServe:
                         daemon_spec.final_config.update(
                             {'custom_config_files': [c.to_json() for c in configs]})
 
-                if self.mgr.cache.host_needs_registry_login(daemon_spec.host) and self.mgr.registry_url:
-                    await self._registry_login(daemon_spec.host, json.loads(str(self.mgr.get_store('registry_credentials'))))
+                registry_credentials = self.mgr.get_store('registry_credentials')
+                if self.mgr.cache.host_needs_registry_login(daemon_spec.host) and registry_credentials:
+                    await self._registry_login(daemon_spec.host, json.loads(registry_credentials))
 
                 self.log.info('%s daemon %s on %s' % (
                     'Reconfiguring' if reconfig else 'Deploying',
@@ -2145,8 +2153,9 @@ class CephadmServe:
             break
         if not host:
             raise OrchestratorError('no hosts defined')
-        if self.mgr.cache.host_needs_registry_login(host) and self.mgr.registry_url:
-            await self._registry_login(host, json.loads(str(self.mgr.get_store('registry_credentials'))))
+        registry_credentials = self.mgr.get_store('registry_credentials')
+        if self.mgr.cache.host_needs_registry_login(host) and registry_credentials:
+            await self._registry_login(host, json.loads(registry_credentials))
 
         j = None
         if not self.mgr.use_repo_digest:

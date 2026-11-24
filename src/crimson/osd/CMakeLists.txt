@@ -19,6 +19,7 @@ add_executable(crimson-osd
   object_metadata_helper.cc
   ops_executer.cc
   osd_operation.cc
+  operation_throttler.cc
   osd_operations/ecrep_request.cc
   osd_operations/client_request.cc
   osd_operations/internal_client_request.cc
@@ -39,8 +40,14 @@ add_executable(crimson-osd
   scheduler/scheduler.cc
   scheduler/mclock_scheduler.cc
   scrub/scrub_machine.cc
+  scrub/scrub_metrics.cc
   scrub/scrub_validator.cc
   scrub/pg_scrubber.cc
+  ${PROJECT_SOURCE_DIR}/src/osd/scrubber/scrub_job.cc
+  scrub/scrub_queue.cc
+  scrub/scrub_scheduler.cc
+  ${PROJECT_SOURCE_DIR}/src/osd/scrubber/scrub_resources.cc
+  scrub/scrub_reservations.cc
   osdmap_gate.cc
   pg_activation_blocker.cc
   pg_map.cc

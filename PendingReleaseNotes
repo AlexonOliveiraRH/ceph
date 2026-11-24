@@ -96,6 +96,16 @@
   FIFO-backed bilogs can only be trimmed from the front.
 * RGW: S3 Select is deprecated. The default value of ``rgw_disable_s3select``
   changed from ``false`` to ``true``.
+* RGW: CopyObject now applies the destination bucket's default encryption
+  when the request carries no encryption headers. Like PutObject, it also
+  rejects SSE-C combined with SSE-KMS or SSE-S3 headers, and SSE-KMS
+  headers sent without ``x-amz-server-side-encryption: aws:kms``.
+* RGW: A CopyObject request whose source and destination are the same object
+  is now accepted when it changes the object's encryption type, key or
+  algorithm, so an existing object can be re-encrypted in place without
+  replacing its metadata. An object written with ``aes-256-cbc`` counts as
+  changed once ``rgw_crypt_sse_algorithm`` is ``aes-256-gcm``, and the new
+  encryption can come from the bucket's default encryption.
 
 * RGW: Fixed a bug in same-account evaluation of bucket policy statements that
   allow the account principal. Users and roles in that account now require a
@@ -119,6 +129,9 @@
   re-execs under GNU bash >= 4 when the system bash is too old, and honors a
   ``$GETOPT`` environment override so GNU getopt can be selected
   (``brew install bash gnu-getopt``).
+
+* CephFS: Added support to search using filter for the commands used for listing the
+  volumes, subvolumes, subvolumegroups, snapshots.
 
 * CephFS: Added a multi-tiered scoring matrix to the MDS Monitor to dynamically
   prioritize standby promotion during failover events. The ``mds_join_fs`` configuration
@@ -196,6 +209,10 @@
   ``--namespace-isolated``, but only subvolumes created afterwards inherit the
   isolation. See the "Subvolume groups" section of ``doc/cephfs/fs-volumes.rst``
   for the restrictions that apply when converting an existing group.
+
+* CephFS: Setting subvolumegroup pins on the default group i.e. ``_nogroup``
+  is now allowed. It can be done by providing ``_nogroup`` as the group name.
+  ``ceph fs subvolumegroup pin <vol_name> _nogroup <pin_type> <pin_setting>``
 
 * CephFS: The ``client_force_lazyio`` configuration option is now correctly marked
   as not supporting runtime updates. Previously, the configuration schema indicated

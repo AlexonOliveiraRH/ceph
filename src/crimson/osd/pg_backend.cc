@@ -5,9 +5,6 @@
 
 #include <charconv>
 #include <optional>
-#include <boost/range/adaptor/filtered.hpp>
-#include <boost/range/adaptor/transformed.hpp>
-#include <boost/range/algorithm/copy.hpp>
 #include <fmt/format.h>
 #include <fmt/ostream.h>
 #include "include/err.h" // for MAX_ERRNO
@@ -536,6 +533,15 @@ PGBackend::write_iertr::future<> PGBackend::_writefull(
       coll->get_cid(), ghobject_t{os.oi.soid}, 0, bl.length(),
       bl, flags);
   }
+  // writefull always rewrites the whole object from offset 0, so the digest
+  // must be refreshed even for a zero-length write (which truncates the
+  // object to 0).  Matches PrimaryLogPG's CEPH_OSD_OP_WRITEFULL, where this
+  // is done outside the length check.
+  if (!local_conf().get_val<bool>("osd_skip_data_digest")) {
+    os.oi.set_data_digest(bl.crc32c(-1));
+  } else {
+    os.oi.clear_data_digest();
+  }
   osd_op_params.clean_regions.mark_data_region_dirty(
     0,
     std::max((uint64_t)bl.length(), os.oi.size));
@@ -749,13 +755,30 @@ PGBackend::write_iertr::future<> PGBackend::write(
       txn.nop();
     }
   } else {
+    // Compute data digest before the write consumes buf
+    bool skip_data_digest = local_conf().get_val<bool>("osd_skip_data_digest");
+    if (offset == 0 && length >= os.oi.size && !skip_data_digest) {
+      // Writing whole object from start: fresh digest
+      os.oi.set_data_digest(buf.crc32c(-1));
+    } else if (offset == os.oi.size && os.oi.is_data_digest()) {
+      // Appending to end with an existing digest
+      if (skip_data_digest) {
+        os.oi.clear_data_digest();
+      } else {
+        os.oi.set_data_digest(buf.crc32c(os.oi.data_digest));
+      }
+    } else {
+      // Partial write or overwrite: digest no longer valid
+      os.oi.clear_data_digest();
+    }
+
     txn.write(coll->get_cid(), ghobject_t{os.oi.soid},
-	      offset, length, std::move(buf), op.flags);
+              offset, length, std::move(buf), op.flags);
     update_size_and_usage(delta_stats, osd_op_params.modified_ranges,
                           os.oi, offset, length);
   }
   osd_op_params.clean_regions.mark_data_region_dirty(op.extent.offset,
-						     op.extent.length);
+                                                     op.extent.length);
   logger().debug("{} clean_regions modified", __func__);
 
   return seastar::now();
@@ -783,6 +806,25 @@ PGBackend::interruptible_future<> PGBackend::write_same(
     repeated_indata.append(osd_op.indata);
   }
   maybe_create_new_object(os, txn, delta_stats);
+
+  // Compute data digest before the write consumes repeated_indata
+  bool skip_data_digest = local_conf().get_val<bool>("osd_skip_data_digest");
+  const uint64_t offset = op.writesame.offset;
+  if (offset == 0 && len >= os.oi.size && !skip_data_digest) {
+    // Writing whole object from start: fresh digest
+    os.oi.set_data_digest(repeated_indata.crc32c(-1));
+  } else if (offset == os.oi.size && os.oi.is_data_digest()) {
+    // Appending to end with an existing digest
+    if (skip_data_digest) {
+      os.oi.clear_data_digest();
+    } else {
+      os.oi.set_data_digest(repeated_indata.crc32c(os.oi.data_digest));
+    }
+  } else {
+    // Partial write or overwrite: digest no longer valid
+    os.oi.clear_data_digest();
+  }
+
   txn.write(coll->get_cid(), ghobject_t{os.oi.soid},
             op.writesame.offset, len,
             std::move(repeated_indata), op.flags);
@@ -945,6 +987,18 @@ PGBackend::append_ierrorator::future<> PGBackend::append(
   }
   maybe_create_new_object(os, txn, delta_stats);
   if (op.extent.length) {
+    // Compute data digest before the write consumes osd_op.indata.
+    // Append always writes at the current end of the object (offset == os.oi.size),
+    // so follow the same branch logic as write() with offset == os.oi.size.
+    bool skip_data_digest = local_conf().get_val<bool>("osd_skip_data_digest");
+    if (os.oi.is_data_digest() && !skip_data_digest) {
+      // Incrementally extend an existing digest
+      os.oi.set_data_digest(osd_op.indata.crc32c(os.oi.data_digest));
+    } else {
+      // No prior digest or digest tracking is disabled: invalidate
+      os.oi.clear_data_digest();
+    }
+
     txn.write(coll->get_cid(), ghobject_t{os.oi.soid},
               os.oi.size /* offset */, op.extent.length,
               std::move(osd_op.indata), op.flags);
@@ -1135,23 +1189,19 @@ PGBackend::list_objects(
       store, coll, gstart, gend, limit, 0));
 
   std::vector<hobject_t> objects;
-  boost::copy(
-    gobjects |
-    boost::adaptors::filtered([](const ghobject_t& o) {
-      if (o.is_pgmeta()) {
-	return false;
-      } else if (o.hobj.is_temp()) {
-	return false;
-      } else if (o.is_internal_pg_local()) {
-	return false;
-      } else {
-	return o.is_no_gen();
-      }
-    }) |
-    boost::adaptors::transformed([](const ghobject_t& o) {
-      return o.hobj;
-    }),
-    std::back_inserter(objects));
+  objects.reserve(gobjects.size());
+  for (const auto& o : gobjects) {
+    if (o.is_pgmeta()) {
+      continue;
+    } else if (o.hobj.is_temp()) {
+      continue;
+    } else if (o.is_internal_pg_local()) {
+      continue;
+    } else if (!o.is_no_gen()) {
+      continue;
+    }
+    objects.push_back(o.hobj);
+  }
   co_return std::make_tuple(objects, next.hobj);
 }
 
@@ -1166,13 +1216,23 @@ PGBackend::setxattr_ierrorator::future<> PGBackend::setxattr(
       osd_op.op.xattr.value_len > local_conf()->osd_max_attr_size) {
     return crimson::ct_error::file_too_large::make();
   }
-  return crimson::os::with_store<
-    &crimson::os::FuturizedStore::Shard::get_max_attr_name_length
-  >(store).then([this, &os, &osd_op, &txn, &delta_stats, &attr_cache](unsigned store_max_name_len) {
+  return interruptor::make_interruptible(
+    setxattr_errorator::future<store_kv_limits_t>(get_store_kv_limits())
+  ).safe_then_interruptible([this, &os, &osd_op, &txn, &delta_stats, &attr_cache](
+      store_kv_limits_t limits) -> setxattr_ierrorator::future<> {
     const auto max_name_len = std::min<uint64_t>(
-      store_max_name_len, local_conf()->osd_max_attr_name_len);
+      limits.max_attr_name_len, local_conf()->osd_max_attr_name_len);
     if (osd_op.op.xattr.name_len > max_name_len) {
       return setxattr_ierrorator::future<>(crimson::ct_error::enametoolong::make());
+    }
+    // The store keeps the name with a "_" prefix. A store transaction
+    // cannot fail, so reject an entry that the store cannot keep here.
+    const uint64_t kv_len =
+      uint64_t(1) + osd_op.op.xattr.name_len + osd_op.op.xattr.value_len;
+    if (kv_len > limits.max_kv_len) {
+      logger().info("setxattr on obj={}: name + value {} > store limit {}",
+                    os.oi.soid, kv_len, limits.max_kv_len);
+      return setxattr_ierrorator::future<>(crimson::ct_error::file_too_large::make());
     }
 
     maybe_create_new_object(os, txn, delta_stats);
@@ -1728,7 +1788,21 @@ PGBackend::omap_get_vals_by_keys(
     );
 }
 
-PGBackend::interruptible_future<>
+seastar::future<PGBackend::store_kv_limits_t>
+PGBackend::get_store_kv_limits()
+{
+  if (store_kv_limits) {
+    return seastar::make_ready_future<store_kv_limits_t>(*store_kv_limits);
+  }
+  return crimson::os::with_store<
+    &crimson::os::FuturizedStore::Shard::get_kv_limits
+  >(store).then([this](store_kv_limits_t limits) {
+    store_kv_limits = limits;
+    return limits;
+  });
+}
+
+PGBackend::omap_set_ierrorator::future<>
 PGBackend::omap_set_vals(
   ObjectState& os,
   const OSDOp& osd_op,
@@ -1736,29 +1810,66 @@ PGBackend::omap_set_vals(
   osd_op_params_t& osd_op_params,
   object_stat_sum_t& delta_stats)
 {
-  maybe_create_new_object(os, txn, delta_stats);
-
   ceph::bufferlist to_set_bl;
+  // Largest key and largest key + value in the request, for the store
+  // limits below
+  uint64_t max_key_len = 0;
+  uint64_t max_kv_len = 0;
   try {
     auto p = osd_op.indata.cbegin();
     decode_str_str_map_to_bl(p, &to_set_bl);
+    // to_set_bl holds the encoded map<string, bufferlist>: read only the
+    // length of each key and value, and skip their bytes.
+    auto q = to_set_bl.cbegin();
+    uint32_t num;
+    decode(num, q);
+    while (num--) {
+      uint32_t klen, vlen;
+      decode(klen, q);
+      q += klen;
+      decode(vlen, q);
+      q += vlen;
+      max_key_len = std::max<uint64_t>(max_key_len, klen);
+      max_kv_len = std::max<uint64_t>(max_kv_len, uint64_t(klen) + vlen);
+    }
   } catch (buffer::error&) {
     throw crimson::osd::invalid_argument{};
   }
 
-  txn.omap_setkeys(coll->get_cid(), ghobject_t{os.oi.soid}, to_set_bl);
-  osd_op_params.clean_regions.mark_omap_dirty();
-  delta_stats.num_wr++;
-  delta_stats.num_wr_kb += shift_round_up(to_set_bl.length(), 10);
-  if (!os.oi.is_omap()) {
-    os.oi.set_flag(object_info_t::FLAG_OMAP);
-    delta_stats.num_objects_omap++;
-  }
-  os.oi.clear_omap_digest();
-  return seastar::now();
+  return interruptor::make_interruptible(
+    omap_set_errorator::future<store_kv_limits_t>(get_store_kv_limits())
+  ).safe_then_interruptible([this, &os, &txn, &osd_op_params, &delta_stats,
+                             max_key_len, max_kv_len,
+                             to_set_bl=std::move(to_set_bl)](
+      store_kv_limits_t limits) mutable -> omap_set_ierrorator::future<> {
+    // A store transaction cannot fail, so reject an entry that the
+    // store cannot keep here, before the transaction has any of it.
+    if (max_key_len > limits.max_omap_key_len) {
+      logger().info("omap_set_vals on obj={}: key {} > store limit {}",
+                    os.oi.soid, max_key_len, limits.max_omap_key_len);
+      return crimson::ct_error::enametoolong::make();
+    }
+    if (max_kv_len > limits.max_kv_len) {
+      logger().info("omap_set_vals on obj={}: key + value {} > store limit {}",
+                    os.oi.soid, max_kv_len, limits.max_kv_len);
+      return crimson::ct_error::file_too_large::make();
+    }
+
+    maybe_create_new_object(os, txn, delta_stats);
+    txn.omap_setkeys(coll->get_cid(), ghobject_t{os.oi.soid}, to_set_bl);
+    osd_op_params.clean_regions.mark_omap_dirty();
+    delta_stats.num_wr++;
+    delta_stats.num_wr_kb += shift_round_up(to_set_bl.length(), 10);
+    if (!os.oi.is_omap()) {
+      os.oi.set_flag(object_info_t::FLAG_OMAP);
+      delta_stats.num_objects_omap++;
+    }
+    os.oi.clear_omap_digest();
+    return omap_set_ierrorator::future<>(seastar::now());
+  });
 }
 
-PGBackend::interruptible_future<>
+PGBackend::omap_set_ierrorator::future<>
 PGBackend::omap_set_header(
   ObjectState& os,
   const OSDOp& osd_op,
@@ -1766,16 +1877,30 @@ PGBackend::omap_set_header(
   osd_op_params_t& osd_op_params,
   object_stat_sum_t& delta_stats)
 {
-  maybe_create_new_object(os, txn, delta_stats);
-  txn.omap_setheader(coll->get_cid(), ghobject_t{os.oi.soid}, osd_op.indata);
-  osd_op_params.clean_regions.mark_omap_dirty();
-  delta_stats.num_wr++;
-  if (!os.oi.is_omap()) {
-    os.oi.set_flag(object_info_t::FLAG_OMAP);
-    delta_stats.num_objects_omap++;
-  }
-  os.oi.clear_omap_digest();
-  return seastar::now();
+  return interruptor::make_interruptible(
+    omap_set_errorator::future<store_kv_limits_t>(get_store_kv_limits())
+  ).safe_then_interruptible([this, &os, &osd_op, &txn, &osd_op_params,
+                             &delta_stats](
+      store_kv_limits_t limits) -> omap_set_ierrorator::future<> {
+    // A store transaction cannot fail, so reject a header that the
+    // store cannot keep here.
+    if (osd_op.indata.length() > limits.max_omap_header_len) {
+      logger().info("omap_set_header on obj={}: header {} > store limit {}",
+                    os.oi.soid, osd_op.indata.length(),
+                    limits.max_omap_header_len);
+      return crimson::ct_error::file_too_large::make();
+    }
+    maybe_create_new_object(os, txn, delta_stats);
+    txn.omap_setheader(coll->get_cid(), ghobject_t{os.oi.soid}, osd_op.indata);
+    osd_op_params.clean_regions.mark_omap_dirty();
+    delta_stats.num_wr++;
+    if (!os.oi.is_omap()) {
+      os.oi.set_flag(object_info_t::FLAG_OMAP);
+      delta_stats.num_objects_omap++;
+    }
+    os.oi.clear_omap_digest();
+    return omap_set_ierrorator::future<>(seastar::now());
+  });
 }
 
 PGBackend::interruptible_future<> PGBackend::omap_remove_range(
@@ -1842,7 +1967,7 @@ PGBackend::omap_clear(
   return omap_clear_ertr::now();
 }
 
-PGBackend::interruptible_future<struct stat>
+PGBackend::store_stat_iertr::future<struct stat>
 PGBackend::stat(
   CollectionRef c,
   const ghobject_t& oid) const
