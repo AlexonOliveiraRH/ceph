@@ -1,3 +1,4 @@
+import asyncio
 import datetime
 import ipaddress
 import hashlib
@@ -5,6 +6,7 @@ import json
 import logging
 import uuid
 import os
+import time
 from collections import defaultdict
 from typing import TYPE_CHECKING, Optional, List, cast, Dict, Any, Union, Tuple, Set, \
     DefaultDict, Callable
@@ -52,6 +54,25 @@ REQUIRES_POST_ACTIONS = ['grafana', 'iscsi', 'prometheus', 'alertmanager', 'rgw'
 DISABLED_SERVICES = ['nfs', 'keepalived']
 
 CEPHADM_EXE = ssh.RemoteExecutable('/usr/bin/cephadm')
+
+
+class _PhaseTimer:
+    """Wall-clock time of the steps of a remote cephadm call (SSH
+    connection, command, cephadm binary check and copy), for the log."""
+
+    def __init__(self) -> None:
+        self._start = self._last = time.monotonic()
+        self.phases: List[Tuple[str, float]] = []
+
+    def mark(self, phase: str) -> None:
+        now = time.monotonic()
+        self.phases.append((phase, now - self._last))
+        self._last = now
+
+    def summary(self) -> str:
+        total = time.monotonic() - self._start
+        steps = ', '.join(f'{phase} {secs:.2f}s' for phase, secs in self.phases)
+        return f'{total:.2f}s ({steps})'
 
 
 class CephadmServe:
@@ -114,6 +135,11 @@ class CephadmServe:
                     if self.mgr.migration.is_migration_ongoing():
                         continue
 
+                    # Must run before _apply_all_services(): only an active
+                    # agent spec is applied, and use_agent owns that spec.
+                    if self.mgr.agent_helpers._handle_use_agent_setting():
+                        continue
+
                     if self._apply_all_services():
                         continue  # did something, refresh
 
@@ -126,9 +152,6 @@ class CephadmServe:
                     self._check_for_moved_osds()
 
                     self._retry_failed_operations()
-
-                    if self.mgr.agent_helpers._handle_use_agent_setting():
-                        continue
 
                     if self.mgr.node_proxy_service.handle_hw_monitoring_setting():
                         continue
@@ -182,10 +205,13 @@ class CephadmServe:
         ]
         if self.mgr.use_agent:
             # _agent_down() only runs once per serve loop, so cap the sleep at
-            # the down-detection threshold. A future larger refactor is to run
+            # down_mult refresh periods. A future larger refactor is to run
             # agent-down detection on its own thread.
+            # Use the effective refresh period: agent_refresh_rate is -1 in
+            # auto mode, which would always give the 30 s floor.
             down_mult = max(self.mgr.agent_down_multiplier, 1.5)
-            candidates.append(int(down_mult * self.mgr.agent_refresh_rate))
+            refresh_rate = self.mgr.http_server.agent.compute_agents_refrsh_rate()
+            candidates.append(int(down_mult * refresh_rate))
         sleep_interval = max(30, min(candidates))
         self.log.debug('Sleeping for %d seconds', sleep_interval)
         self.mgr.event.wait(sleep_interval)
@@ -587,6 +613,13 @@ class CephadmServe:
         return f'rgw-smb.{daemon_id}'
 
     def _service_reference_name(self, service_type: str, daemon_id: str) -> str:
+        if service_type == 'nfs-ganesha':
+            # NFS-Ganesha registers itself in the service map (CEPH block
+            # with register_service = true and nodeid = <cephadm daemon id>
+            # in ganesha.conf) as type 'nfs-ganesha' with id 'nfs.<nodeid>',
+            # which is already the cephadm daemon name.
+            return daemon_id
+
         if service_type not in ['rbd-mirror', 'cephfs-mirror', 'rgw', 'rgw-nfs', 'rgw-smb']:
             name = f'{service_type}.{daemon_id}'
             return name
@@ -673,14 +706,17 @@ class CephadmServe:
         # end up stuck between wanting metadata to be up to date to apply specs
         # and needing to apply the agent spec to get up to date metadata
         if self.mgr.use_agent and not self.mgr.cache.all_host_metadata_up_to_date():
-            self.log.info('Metadata not up to date on all hosts. Skipping non agent specs')
-            try:
-                specs.append(self.mgr.spec_store['agent'].spec)
-            except Exception as e:
-                self.log.debug(f'Failed to find agent spec: {e}')
-                self.mgr.agent_helpers._apply_agent()
+            self.mgr.agent_helpers.report_use_agent_waiting()
+            agent_spec = self.mgr.spec_store.active_specs.get('agent')
+            if agent_spec is None:
+                # A missing or deleted agent spec is (re)created by
+                # _handle_use_agent_setting(); a deleted one is never applied.
+                self.log.debug('No active agent spec')
+                self.mgr.agent_helpers._handle_use_agent_setting()
                 return r
+            specs.append(agent_spec)
         else:
+            self.mgr.agent_helpers.report_use_agent_waiting()
             _specs: List[ServiceSpec] = []
             for sn, spec in self.mgr.spec_store.active_specs.items():
                 _specs.append(spec)
@@ -1986,7 +2022,30 @@ class CephadmServe:
         :env_vars: in format -> [KEY=VALUE, ..]
         """
 
-        await self.mgr.ssh._remote_connection(host, addr)
+        # 'check-host' is logged with how long each step took, as is any
+        # call that had to copy the cephadm binary: adding a host does both,
+        # and adding many hosts at once is slow.
+        command_name = command if isinstance(command, str) else ' '.join(command)
+        log_timing = command_name == 'check-host'
+        timer = _PhaseTimer()
+
+        def _log_timing(failure: str = '') -> None:
+            if log_timing:
+                self.log.info(
+                    f'{command_name} on {host}'
+                    + (f' ({addr})' if addr else '')
+                    + (f' ({failure})' if failure else '')
+                    + f' took {timer.summary()}')
+
+        try:
+            await self.mgr.ssh._remote_connection(host, addr)
+        except asyncio.CancelledError:
+            _log_timing('cancelled')
+            raise
+        except Exception:
+            _log_timing('failed')
+            raise
+        timer.mark('connect')
 
         self.log.debug(f"[{host}] _run_cephadm : command = {command}")
         self.log.debug(f"[{host}] _run_cephadm : args = {args}")
@@ -2083,6 +2142,7 @@ class CephadmServe:
             try:
                 out, err, code = await self.mgr.ssh._execute_command(
                     host, cmd, stdin=stdin, addr=addr)
+                timer.mark(command_name)
                 if code == 2 or code == 127 or 'command not found' in err:
                     # Use invoker to check file existence when SSH hardening is enabled
                     if self.mgr.sudo_hardening and self.mgr.invoker_path:
@@ -2097,18 +2157,29 @@ class CephadmServe:
                         )
                     out_ls, err_ls, code_ls = await self.mgr.ssh._execute_command(host, check_cmd, addr=addr,
                                                                                   log_command=log_output)
+                    timer.mark('binary check')
                     if code_ls == 2:
+                        log_timing = True
                         await self._deploy_cephadm_binary(host, addr)
+                        timer.mark('binary copy')
                         out, err, code = await self.mgr.ssh._execute_command(
                             host, cmd, stdin=stdin, addr=addr)
+                        timer.mark(command_name)
                         # if there is an agent on this host, make sure it is using the most recent
                         # version of cephadm binary
                         if host in self.mgr.inventory:
                             for agent in self.mgr.cache.get_daemons_by_type('agent', host):
                                 self.mgr._schedule_daemon_action(agent.name(), 'redeploy')
 
+            except asyncio.CancelledError:
+                _log_timing('cancelled')
+                raise
             except Exception as e:
-                await self.mgr.ssh._reset_con(host)
+                # No reset of the host's connection here: _execute_command()
+                # closes the connection a command failed on, and
+                # _remote_connection() replaces a closed one. The cached
+                # connection may be in use by other commands for the host.
+                _log_timing('failed')
                 if error_ok:
                     return [], [str(e)], 1
                 raise
@@ -2125,13 +2196,19 @@ class CephadmServe:
                     cmd = ssh.RemoteCommand(CEPHADM_EXE, final_args)
                 out, err, code = await self.mgr.ssh._execute_command(
                     host, cmd, stdin=stdin, addr=addr)
+                timer.mark(command_name)
+            except asyncio.CancelledError:
+                _log_timing('cancelled')
+                raise
             except Exception as e:
-                await self.mgr.ssh._reset_con(host)
+                # see the 'root' mode case above
+                _log_timing('failed')
                 if error_ok:
                     return [], [str(e)], 1
                 raise
         else:
             assert False, 'unsupported mode'
+        _log_timing(f'exit code {code}' if code else '')
 
         if log_output:
             self.log.debug(f'[{host}] code: {code}')

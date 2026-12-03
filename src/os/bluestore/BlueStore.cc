@@ -904,8 +904,6 @@ struct LruBufferCacheShard : public BlueStore::BufferCacheShard {
       BlueStore::Buffer *b = &*i;
       ceph_assert(b->is_clean());
       dout(20) << __func__ << " rm " << *b << dendl;
-      ceph_assert(*(b->cache_age_bin) >= b->length);
-      *(b->cache_age_bin) -= b->length;
       b->space->_rm_buffer(this, b);
     }
     num = lru.size();
@@ -1080,6 +1078,9 @@ public:
     default:
       ceph_abort_msg("bad cache_private");
     }
+    // It is technically possible to preserve original depth of age bin, but
+    // it is not worth it. This puts the buffer in our newest age bin.
+    b->cache_age_bin = age_bins.front();
     if (!b->is_empty()) {
       buffer_bytes += b->length;
       list_bytes[b->cache_private] += b->length;
@@ -5668,7 +5669,7 @@ void BlueStore::trim_free_space(const string& type, std::ostream& outss)
     ceph_assert(len > 0);
     interval_set<uint64_t> to_discard;
     to_discard.union_insert(off, len);
-    bdev->try_discard(to_discard, false);
+    bdev->try_discard(to_discard, false, true);
   };
   if (type == "bdev-block") {
     if (!bdev->is_discard_supported()) {
