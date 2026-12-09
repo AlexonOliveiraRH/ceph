@@ -6118,7 +6118,19 @@ Capability* MDCache::try_reconnect_cap(CInode *in, Session *session)
   client_t client = session->info.get_client();
   Capability *cap = nullptr;
   const cap_reconnect_t *rc = get_replay_cap_reconnect(in->ino(), client);
-  if (rc) {
+  if (!rc)
+    return nullptr;
+
+  if (session->is_closed()) {
+    // The session reconnected but was closed (e.g. evicted) before its
+    // replayed request ran.  Its client will never use or release the
+    // cap, and the closed session is no longer in the sessionmap, so
+    // drop the reconnected cap instead of attaching it.
+    dout(10) << "try_reconnect_cap client." << client
+	     << " session closed, dropping reconnected cap on " << *in << dendl;
+    remove_replay_cap_reconnect(in->ino(), client);
+    mds->logger->inc(l_mds_closed_session_caps_skipped);
+  } else {
     cap = in->reconnect_cap(client, *rc, session);
     dout(10) << "try_reconnect_cap client." << client
 	     << " reconnect wanted " << ccap_string(rc->capinfo.wanted)
@@ -6139,13 +6151,12 @@ Capability* MDCache::try_reconnect_cap(CInode *in, Session *session)
       in->choose_lock_states(dirty_caps);
       dout(15) << " chose lock states on " << *in << dendl;
     }
+  }
 
-    auto it =
-      cap_reconnect_waiters.find(in->ino());
-    if (it != cap_reconnect_waiters.end()) {
-      mds->queue_waiters(it->second);
-      cap_reconnect_waiters.erase(it);
-    }
+  auto it = cap_reconnect_waiters.find(in->ino());
+  if (it != cap_reconnect_waiters.end()) {
+    mds->queue_waiters(it->second);
+    cap_reconnect_waiters.erase(it);
   }
   return cap;
 }
@@ -8432,6 +8443,12 @@ bool MDCache::shutdown_pass()
 
   // (only do this once!)
   if (!mds->mdlog->is_capped()) {
+    // Every stray removal must reach the journal before the cap: a purge
+    // that completes after it could not journal its removal.
+    if (!stray_manager.flush_purged_strays()) {
+      dout(5) << "still have strays to journal" << dendl;
+      return false;
+    }
     dout(5) << "capping the mdlog" << dendl;
     mds->mdlog->submit_entry(new ELid());
     mds->mdlog->flush();
@@ -10872,6 +10889,17 @@ void MDCache::discover_path(CDir *base,
     if (!onfinish)
       onfinish = new C_MDC_RetryDiscoverPath2(this, base, snap, want_path);
     base->add_waiter(CDir::WAIT_SINGLEAUTH, onfinish);
+    return;
+  } else if (from == mds->get_nodeid()) {
+    // This rank imported the dirfrag while the discover waited for a single
+    // auth. There is nothing to discover. Whoever waits for the dentry looks
+    // at the dirfrag again.
+    MDSContext::vec finished;
+    base->take_dentry_waiting(want_path[0], snap, snap, finished);
+    if (onfinish) {
+      finished.push_back(onfinish);
+    }
+    mds->queue_waiters(finished);
     return;
   }
 
@@ -15368,6 +15396,15 @@ void MDCache::aggregate_snap_sets(const std::vector<std::unique_ptr<SnapSetConte
 	auto next_it = it1 + 1;
 	dout(20) << __func__ << ": [next cloneid: " << next_it->cloneid << " snaps: " << next_it->snaps
 		 << " overlap: " << next_it->overlap << "]" << dendl;
+	if (it1->size == 0 && next_it->size == 0) {
+	  // truncating an already empty object under a newer snap context
+	  // still clones it. the object is empty on both sides of this clone,
+	  // so there is no extent to report.
+	  dout(10) << __func__ << ": empty on both sides, nothing changed" << dendl;
+	  ++it1;
+	  continue;
+	}
+
 	auto sz = next_it->size;
 	if (sz == 0) {
 	  // this object is a hole in the file.

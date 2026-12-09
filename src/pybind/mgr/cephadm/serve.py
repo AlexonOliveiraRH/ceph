@@ -54,6 +54,7 @@ REQUIRES_POST_ACTIONS = ['grafana', 'iscsi', 'prometheus', 'alertmanager', 'rgw'
 DISABLED_SERVICES = ['nfs', 'keepalived']
 
 CEPHADM_EXE = ssh.RemoteExecutable('/usr/bin/cephadm')
+DAEMON_RETRY_INTERVAL_SECONDS = 10
 
 
 class _PhaseTimer:
@@ -91,6 +92,7 @@ class CephadmServe:
         self.mgr: "CephadmOrchestrator" = mgr
         self.log = logger
         self.last_certificates_check: Optional[datetime.datetime] = None
+        self._daemon_retry_requested = False
 
     def serve(self) -> None:
         """
@@ -103,6 +105,7 @@ class CephadmServe:
 
         while self.mgr.run:
             self.log.debug("serve loop start")
+            self._daemon_retry_requested = False
 
             try:
 
@@ -212,7 +215,11 @@ class CephadmServe:
             down_mult = max(self.mgr.agent_down_multiplier, 1.5)
             refresh_rate = self.mgr.http_server.agent.compute_agents_refrsh_rate()
             candidates.append(int(down_mult * refresh_rate))
-        sleep_interval = max(30, min(candidates))
+        if self._daemon_retry_requested:
+            sleep_interval = DAEMON_RETRY_INTERVAL_SECONDS
+        else:
+            sleep_interval = max(30, min(candidates))
+
         self.log.debug('Sleeping for %d seconds', sleep_interval)
         self.mgr.event.wait(sleep_interval)
         self.mgr.event.clear()
@@ -1416,6 +1423,7 @@ class CephadmServe:
                         continue
                 nvmeof_redeploy_group = None
                 nvmeof_gateway_disabled = False
+                retry_soon = False
                 nvmeof_service: Optional[NvmeofService] = None
 
                 if (
@@ -1439,6 +1447,7 @@ class CephadmServe:
                         r,
                         nvmeof_redeploy_group,
                         nvmeof_gateway_disabled,
+                        retry_soon,
                     ) = nvmeof_service.ok_to_redeploy(
                         dd,
                         nvmeof_redeploy_groups,
@@ -1452,6 +1461,8 @@ class CephadmServe:
                             dd.name(),
                             r.stderr,
                         )
+                        if retry_soon:
+                            self._daemon_retry_requested = True
                         continue
 
                 try:
@@ -1983,11 +1994,14 @@ class CephadmServe:
                                 image: Optional[str] = "",
                                 log_output: Optional[bool] = True,
                                 use_current_daemon_image: bool = False,
+                                timeout: Optional[int] = None,
                                 ) -> Any:
         try:
             out, err, code = await self._run_cephadm(
                 host, entity, command, args, no_fsid=no_fsid, error_ok=error_ok,
-                image=image, log_output=log_output, use_current_daemon_image=use_current_daemon_image)
+                image=image, log_output=log_output,
+                use_current_daemon_image=use_current_daemon_image,
+                timeout=timeout)
             if code:
                 raise OrchestratorError(f'host {host} `cephadm {command}` returned {code}: {err}')
         except Exception as e:
@@ -2222,12 +2236,12 @@ class CephadmServe:
                 f'stderr: {err}')
         return [out], [err], code
 
-    async def _get_container_image_info(self, image_name: str) -> ContainerInspectInfo:
-        # pick a random host...
-        host = None
-        for host_name in self.mgr.inventory.keys():
-            host = host_name
-            break
+    async def _get_container_image_info(
+            self, image_name: str,
+            host: Optional[str] = None,
+            timeout: Optional[int] = None) -> ContainerInspectInfo:
+        if host is None:
+            host = self.mgr._any_inventory_host()
         if not host:
             raise OrchestratorError('no hosts defined')
         registry_credentials = self.mgr.get_store('registry_credentials')
@@ -2239,7 +2253,7 @@ class CephadmServe:
             try:
                 j = await self._run_cephadm_json(host, '', 'inspect-image', [],
                                                  image=image_name, no_fsid=True,
-                                                 error_ok=True)
+                                                 error_ok=True, timeout=timeout)
             except OrchestratorError:
                 pass
 
@@ -2249,7 +2263,8 @@ class CephadmServe:
                 pullargs.append("--insecure")
 
             j = await self._run_cephadm_json(host, '', 'pull', pullargs,
-                                             image=image_name, no_fsid=True)
+                                             image=image_name, no_fsid=True,
+                                             timeout=timeout)
         r = ContainerInspectInfo(
             j['image_id'],
             j.get('ceph_version'),

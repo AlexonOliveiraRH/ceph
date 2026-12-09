@@ -26,20 +26,25 @@ Advanced: Metadata repair tools
 Journal export
 --------------
 
-Before attempting any dangerous operation, make a copy of the journal by
-running the following command:
+Before attempting any dangerous operation, make a copy of the journal of every
+MDS rank by running the following command:
 
 .. prompt:: bash #
 
-   cephfs-journal-tool journal export backup.bin
+   cephfs-journal-tool --rank=<fs_name>:all journal export backup.bin
+
+If the file system has more than one rank, this writes one file per rank,
+named ``backup.bin.<rank>``.
 
 The backed up journal will come in handy in case the recovery procedure does
 not go as expected. The MDS journal can be restored to its original state by
-importing from the backed up journal:
+importing from the backed up journal. Import takes one rank at a time:
 
 .. prompt:: bash #
 
-   cephfs-journal-tool journal import backup.bin
+   cephfs-journal-tool --rank=<fs_name>:<rank> journal import backup.bin.<rank>
+
+For a file system with a single rank, the file is ``backup.bin``.
 
 Dentry recovery from journal
 ----------------------------
@@ -49,11 +54,11 @@ attempt to recover file metadata by running the following command:
 
 .. prompt:: bash #
 
-   cephfs-journal-tool event recover_dentries summary
+   cephfs-journal-tool --rank=<fs_name>:0 event recover_dentries summary
 
-By default, this command acts on MDS rank ``0``. Pass the option ``--rank=<n>``
-to the ``cephfs-journal-tool`` command to operate on other ranks or pass
-``--rank=all`` to operate on all MDS ranks.
+``cephfs-journal-tool`` has no default rank: ``--rank`` is required. Pass
+``--rank=<fs_name>:<rank>`` to operate on one MDS rank, or
+``--rank=<fs_name>:all`` to operate on all MDS ranks.
 
 This command writes all inodes and dentries recoverable from the journal into
 the backing store, but only if these inodes and dentries are higher-versioned
@@ -92,10 +97,11 @@ that an MDS cannot replay:
 
 .. prompt:: bash #
 
-   cephfs-journal-tool [--rank=<fs_name>:{mds-rank|all}] journal reset --yes-i-really-really-mean-it
+   cephfs-journal-tool --rank=<fs_name>:{<rank>|all} journal reset --yes-i-really-really-mean-it
 
-Specify the filesystem and the MDS rank using the ``--rank`` option when the
-file system has or had multiple active MDS daemons.
+``--rank`` is required. Pass ``--rank=<fs_name>:<rank>`` to reset the journal
+of one MDS rank, or ``--rank=<fs_name>:all`` to reset the journals of all MDS
+ranks.
 
 .. warning:: Resetting the journal *will* cause metadata to be lost unless the
    journal data has been extracted by other means such as ``recover_dentries``.
@@ -235,7 +241,8 @@ data pool. ``cephfs-data-scan`` calls it the *main* data pool:
 - ``scan_extents`` reads every data pool, because each file's data objects are
   in the pool that its layout names. If you name the pools yourself, name all
   of them, the main data pool first. A file whose data is in a pool that you
-  leave out doesn't get its size and modification time recovered correctly.
+  leave out is recovered as an empty file whose layout names the main data
+  pool, and running the scans again doesn't correct it.
 - ``scan_inodes`` and ``cleanup`` read only the main data pool, where the
   backtraces are. If you name a different pool, the tool stops with a warning
   unless you pass ``--force-pool``.
@@ -247,6 +254,9 @@ commands need only the main data pool.
 
 If the cluster has more than one file system, pass ``--filesystem <fs_name>``
 to every ``cephfs-data-scan`` command.
+
+Running the data scan
+~~~~~~~~~~~~~~~~~~~~~
 
 Note the data scan tool can be time consuming. To enable progress updates
 during its operation, enable the cli_api tool.
