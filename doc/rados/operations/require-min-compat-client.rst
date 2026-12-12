@@ -4,6 +4,10 @@
  Minimum Compatible Client
 ===========================
 
+.. meta::
+   :description: The require_min_compat_client flag of the OSDMap, the commands that set, check and lower it, and the minimum client release and Linux kernel that each gated feature needs.
+   :ceph-page-type: reference
+
 The ``require_min_compat_client`` field of the OSDMap declares the minimum
 Ceph client release the cluster expects of its clients. It is an
 operator-set hint that authorizes use of on-map features whose encoding
@@ -17,6 +21,12 @@ gates operator commands that would place feature bits into the OSDMap which
 only newer clients understand. Once those features are in active use,
 older clients can no longer parse the OSDMap; they lose the ability to
 locate objects and will error or disconnect.
+
+From ``vampire`` on, the flag also refuses clients at connect time: once it
+is set to that release, clients and MDSes that cannot follow a pool migration
+are turned away by the monitors and OSDs (see :ref:`which clients can follow a
+migration <pool_migration_clients>`), and the flag cannot be lowered below it
+again.
 
 Setting the flag
 ================
@@ -74,6 +84,8 @@ features in active use on the map:
 
    * - Feature in use
      - Minimum release
+   * - Pool migration requirement (set along with ``vampire``)
+     - ``vampire``
    * - CRUSH MSR rules
      - ``squid``
    * - ``pg-upmap-primary`` entries
@@ -149,6 +161,9 @@ kernel clients are present in the cluster, that column can be ignored.
        | balancer ``read`` mode
        | balancer ``upmap-read`` mode
      - ``reef``
+     - not yet implemented
+   * - ``ceph osd pool migrate``
+     - ``vampire``
      - not yet implemented
 
 .. warning::
